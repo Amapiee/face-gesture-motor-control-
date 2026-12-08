@@ -94,17 +94,20 @@ def detect_face_locations_fast(frame: np.ndarray, scale: float = FACE_SCALE):
 
 
 def recognize_single_face(
-    rgb_small: np.ndarray,
-    small_loc: Tuple[int, int, int, int],
+    bgr_frame: np.ndarray,
+    full_box: Tuple[int, int, int, int],
     known_encodings: List[np.ndarray],
 ) -> Optional[int]:
-    """Trích xuất 128D cho duy nhất 1 khuôn mặt đã phát hiện và so khớp."""
-    encodings = face_recognition.face_encodings(rgb_small, [small_loc])
+    """Trích xuất 128D trên khung hình gốc tại đúng vùng mặt đã phát hiện."""
+    rgb_full = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
+    encodings = face_recognition.face_encodings(rgb_full, [full_box])
     if not encodings:
         return None
     distances = face_recognition.face_distance(known_encodings, encodings[0])
     best_idx = int(np.argmin(distances))
-    if distances[best_idx] <= FACE_TOLERANCE:
+    best_dist = float(distances[best_idx])
+    LOGGER.info("Face distance: %.3f (nguong <= %.2f)", best_dist, FACE_TOLERANCE)
+    if best_dist <= FACE_TOLERANCE:
         return best_idx
     return None
 
@@ -269,7 +272,7 @@ def main():
                     else:
                         # Có đúng 1 khuôn mặt: tiến hành so khớp danh tính
                         box, small_loc = boxes[0]
-                        matched_idx = recognize_single_face(rgb_small, small_loc, known_encodings)
+                        matched_idx = recognize_single_face(frame, box, known_encodings)
                         if matched_idx is not None:
                             name = known_names[matched_idx]
                             current_faces_boxes.append((box, name))
@@ -327,19 +330,22 @@ def main():
                         # Đúng 1 mặt: Cập nhật thời điểm nhìn thấy
                         auth.last_face_seen = now
                         box, small_loc = boxes[0]
-                        current_faces_boxes = [(box, known_names[auth.member_idx])]
+                        member_idx = auth.member_idx
+                        if member_idx is None:
+                            continue
+                        current_faces_boxes = [(box, known_names[member_idx])]
 
                         # Tái xác thực danh tính định kỳ (mỗi 3s)
                         if now - auth.last_reverify >= REVERIFY_INTERVAL_AUTH:
                             auth.last_reverify = now
-                            matched_idx = recognize_single_face(rgb_small, small_loc, known_encodings)
-                            if matched_idx != auth.member_idx:
+                            matched_idx = recognize_single_face(frame, box, known_encodings)
+                            if matched_idx != member_idx:
                                 auth.lock(now, "LOCKED: Phat hien doi nguoi dieu khien")
                                 request_stop(auth.status)
                                 gesture_filter = GestureFilter()
                                 gesture_recognizer.reset()
                                 hand_active = False
-
+                                
             # In log khi trạng thái hệ thống thay đổi
             if auth.status != previous_status:
                 LOGGER.info("Trang thai: %s", auth.status)
