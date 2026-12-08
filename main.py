@@ -31,7 +31,7 @@ LOGGER = logging.getLogger("FaceHandController")
 BASE_DIR = Path(__file__).resolve().parent
 
 # --- CẤU HÌNH HỆ THỐNG ------------------------------------------------------------
-TEAM_MEMBERS = [("Team Member", "team_member_1.jpg", "team_member_2.jpg")]  # Danh sách thành viên nhóm (tên, file ảnh mẫu)
+TEAM_MEMBERS = [("Team Member", "team_member_1.jpg"), ("Team Member", "team_member_2.jpg")]
 DEFAULT_CAMERA_SOURCE = "rtsp://admin:VZBRIC@192.168.1.146:554/ch1/main"
 
 # Tối ưu hóa xử lý ảnh trên Pi 4B
