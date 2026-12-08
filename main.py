@@ -216,6 +216,7 @@ def main():
 
     last_track_time = 0.0
     last_scan_time = 0.0
+    last_frame_id = -1
     previous_status = None
     hand_active = False
 
@@ -231,7 +232,7 @@ def main():
 
     try:
         while camera.is_running():
-            grabbed, frame = camera.read()
+            grabbed, frame, last_frame_id = camera.read(last_frame_id)
             if not grabbed or frame is None:
                 time.sleep(0.01)
                 continue
