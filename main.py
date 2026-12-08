@@ -1,20 +1,15 @@
-"""main.py - Phiên bản tối ưu hóa cho Raspberry Pi 4B (RTSP Camera + AI).
+"""main.py - Phiên bản bất đồng bộ tối ưu cho Raspberry Pi 4B (RTSP Camera + AI).
 
-Các tối ưu hóa chuyên sâu cho Pi 4B:
-1. Threaded Camera: Đọc camera IP (RTSP) trong luồng riêng (camera_stream.py), chống trễ tích lũy.
-2. Dual-tier Face Tracking:
-   - Khi LOCKED: Chỉ chạy nhận diện mặt định kỳ (3-4 lần/giây), không chiếm dụng 100% CPU.
-   - Khi AUTHORIZED: Chỉ dùng face_locations nhanh (scale 0.25, ~40ms) để theo dõi sự hiện diện.
-   - Chỉ tái xác thực vector 128D định kỳ (mỗi 3 giây) hoặc khi có người lạ/nhiều người.
-3. Grace Period chống chớp mắt/rung: Cho phép mất mặt tạm thời 1.0s trước khi khóa hoàn toàn.
-4. Tự động hỗ trợ Headless (SSH không màn hình): Bỏ qua cv2.imshow khi chạy không có GUI.
-5. Hiển thị FPS thực tế để kiểm chứng hiệu năng trên Pi 4.
+Kiến trúc 3 luồng tách biệt:
+1. CameraStream Thread: Đọc luồng RTSP liên tục, loại bỏ trễ tích lũy.
+2. AsyncAIWorker Thread: Chạy nhận diện khuôn mặt + cử chỉ tay ONNX độc lập ở nền.
+3. Main Loop (30 FPS): Cập nhật giao diện mượt mà, xử lý phím bấm và điều tiết nhịp khung hình.
 """
 
 import argparse
 import logging
 import os
-import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,29 +22,37 @@ import numpy as np
 from camera_stream import CameraStream
 from hand_gesture import GestureRecognizer
 
+# Dành 3 nhân cho OpenCV DNN, chừa 1 nhân cho luồng đọc RTSP và luồng chính
 cv2.setNumThreads(3)
 
 LOGGER = logging.getLogger("FaceHandController")
 BASE_DIR = Path(__file__).resolve().parent
 
 # --- CẤU HÌNH HỆ THỐNG ------------------------------------------------------------
-TEAM_MEMBERS = [("Team Member", "team_member_1.jpg"), ("Team Member", "team_member_2.jpg")]
+TEAM_MEMBERS = [
+    ("Team Member", "team_member_1.jpg"),
+    ("Team Member", "team_member_2.jpg"),
+]
 DEFAULT_CAMERA_SOURCE = "rtsp://admin:VZBRIC@192.168.0.105:554/ch1/sub"
 
-# Tối ưu hóa xử lý ảnh trên Pi 4B
-FACE_SCALE = 0.25  # Thu nhỏ về 25% (vd: 640x480 -> 160x120) giúp tìm khuôn mặt siêu nhanh
-FACE_TOLERANCE = 0.45  # Ngưỡng khoảng cách nhận dạng (càng nhỏ càng nghiêm ngặt)
+# Nhịp khung hình mục tiêu của vòng lặp chính (đổi thành 24 hoặc 30 tùy nhu cầu)
+TARGET_FPS = 30
+
+# Tối ưu hóa nhận diện khuôn mặt cho luồng /ch1/sub (640x360)
+FACE_SCALE = 0.5         # 640x360 -> 320x180 px: đủ nét cho HOG bắt mặt chính xác
+FACE_TOLERANCE = 0.53    # Ngưỡng khoảng cách 128D phù hợp với camera IP
 
 # Thời gian và tần suất (giây)
-TRACK_INTERVAL_AUTH = 0.15 # Tần suất quét mặt khi ĐÃ CẤP QUYỀN (6-7 lần/giây)
-DETECT_INTERVAL_LOCKED = 0.2  # Tần suất quét mặt khi đang KHÓA (5 lần/giây)
-REVERIFY_INTERVAL_AUTH = 3.0   # Tần suất xác thực lại danh tính 128D khi ĐÃ CẤP QUYỀN
-FACE_LOST_GRACE_PERIOD = 1.0   # Cho phép mất mặt tối đa 1.0s (tránh nháy khóa do chớp mắt/quay đầu nhẹ)
-AUTH_CONFIRM_CHECKS = 2        # Số lần nhận dạng đúng liên tiếp trước khi cấp quyền
-AUTH_TIMEOUT_SECONDS = 30.0    # Thời hạn tối đa của một phiên điều khiển
-REAUTH_DELAY_SECONDS = 1.0     # Thời gian chờ trước khi cho phép quét lại sau khi bị khóa
+TRACK_INTERVAL_AUTH = 0.15     # Tần suất quét vị trí mặt khi ĐÃ CẤP QUYỀN
+DETECT_INTERVAL_LOCKED = 0.20  # Tần suất quét mặt khi đang KHÓA
+REVERIFY_INTERVAL_AUTH = 3.0   # Tần suất tái xác thực vector 128D khi ĐÃ CẤP QUYỀN
+FACE_LOST_GRACE_PERIOD = 1.0   # Cho phép mất mặt tối đa 1.0s trước khi khóa
+AUTH_CONFIRM_CHECKS = 2        # Số lần khớp mặt liên tiếp để mở khóa
+AUTH_TIMEOUT_SECONDS = 30.0    # Thời hạn tối đa một phiên điều khiển
+REAUTH_DELAY_SECONDS = 1.0     # Thời gian chờ trước khi quét lại sau khi khóa
 
 WINDOW_NAME = "Pi4 Face & Hand Gesture Controller"
+
 
 def load_team_members() -> Tuple[List[np.ndarray], List[str]]:
     """Tải và tính toán trước đặc trưng (128D embeddings) cho các thành viên nhóm."""
@@ -69,7 +72,7 @@ def load_team_members() -> Tuple[List[np.ndarray], List[str]]:
             raise ValueError(f"Khong trich xuat duoc dac trung mat tu: {filename}")
         encodings.append(encoded[0])
         names.append(name)
-        LOGGER.info("Da nạp thanh vien hop le: '%s' tu file %s", name, filename)
+        LOGGER.info("Da nap thanh vien hop le: '%s' tu file %s", name, filename)
     return encodings, names
 
 
@@ -179,8 +182,235 @@ def request_stop(reason: str):
 # ----------------------------------------------------------------------------------
 
 
+class AsyncAIWorker:
+    """Chạy nhận diện mặt và cử chỉ ở thread riêng để không làm nghẽn vòng lặp 30 FPS."""
+
+    def __init__(
+        self,
+        known_encodings: List[np.ndarray],
+        known_names: List[str],
+        gesture_recognizer: GestureRecognizer,
+    ):
+        self.known_encodings = known_encodings
+        self.known_names = known_names
+        self.gesture_recognizer = gesture_recognizer
+
+        self._frame_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._latest_frame: Optional[np.ndarray] = None
+        self._stopped = False
+
+        # Trạng thái nội bộ do worker quản lý
+        self._auth = AuthorizationManager()
+        self._gesture_filter = GestureFilter()
+        self._hand_active = False
+        self._manual_lock_reason: Optional[str] = None
+
+        # Snapshot chia sẻ an toàn sang luồng hiển thị chính
+        self._faces_boxes: List[Tuple[Tuple[int, int, int, int], Optional[str]]] = []
+        self._command: Optional[str] = None
+        self._status: str = self._auth.status
+        self._is_authorized: bool = False
+        self._expires_at: float = 0.0
+        self._ai_fps: float = 0.0
+
+        self._thread = threading.Thread(target=self._run, name="AIWorker", daemon=True)
+
+    def start(self) -> "AsyncAIWorker":
+        self._thread.start()
+        return self
+
+    def submit_frame(self, frame: np.ndarray):
+        """Ghi đè frame mới nhất cho AI xử lý (luôn bỏ qua frame cũ chưa kịp xử lý)."""
+        with self._frame_lock:
+            self._latest_frame = frame
+
+    def request_manual_lock(self, reason: str = "LOCKED: Khoa chu dong bang phim 'r'"):
+        """Yêu cầu khóa hệ thống an toàn từ luồng giao diện."""
+        with self._state_lock:
+            self._manual_lock_reason = reason
+
+    def get_snapshot(self):
+        """Lấy bản sao nhanh trạng thái hiện tại để vẽ HUD ở 30 FPS."""
+        with self._state_lock:
+            return (
+                self._is_authorized,
+                self._status,
+                self._expires_at,
+                self._command,
+                list(self._faces_boxes),
+                self._ai_fps,
+            )
+
+    def stop(self):
+        self._stopped = True
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def _reset_control_state(self, now: float, reason: str):
+        self._auth.lock(now, reason)
+        request_stop(reason)
+        self._gesture_filter = GestureFilter()
+        self.gesture_recognizer.reset()
+        self._hand_active = False
+
+    def _run(self):
+        last_scan_time = 0.0
+        last_track_time = 0.0
+        previous_status = None
+        local_boxes: List[Tuple[Tuple[int, int, int, int], Optional[str]]] = []
+
+        ai_count = 0
+        ai_fps_start = time.monotonic()
+        ai_fps = 0.0
+
+        while not self._stopped:
+            with self._frame_lock:
+                frame = None if self._latest_frame is None else self._latest_frame.copy()
+                self._latest_frame = None
+
+            if frame is None:
+                time.sleep(0.005)
+                continue
+
+            now = time.monotonic()
+            ai_count += 1
+            if now - ai_fps_start >= 1.0:
+                ai_fps = ai_count / (now - ai_fps_start)
+                ai_count = 0
+                ai_fps_start = now
+
+            # Kiểm tra yêu cầu khóa thủ công từ phím 'r'
+            with self._state_lock:
+                manual_reason = self._manual_lock_reason
+                self._manual_lock_reason = None
+            if manual_reason is not None:
+                self._reset_control_state(now, manual_reason)
+                local_boxes = []
+
+            # ------------------------------------------------------------------
+            # GIAI ĐOẠN 1: QUẢN LÝ XÁC THỰC KHUÔN MẶT
+            # ------------------------------------------------------------------
+            if not self._auth.is_authorized:
+                if now >= self._auth.retry_at and (now - last_scan_time >= DETECT_INTERVAL_LOCKED):
+                    last_scan_time = now
+                    _, boxes = detect_face_locations_fast(frame, FACE_SCALE)
+
+                    local_boxes = []
+                    if len(boxes) == 0:
+                        self._auth.candidate_idx = None
+                        self._auth.confirm_count = 0
+                        self._auth.status = "LOCKED: Khong thay khuon mat"
+                    elif len(boxes) > 1:
+                        self._auth.candidate_idx = None
+                        self._auth.confirm_count = 0
+                        self._auth.status = "LOCKED: Phat hien nhieu nguoi (>1)"
+                        for box, _ in boxes:
+                            local_boxes.append((box, "Canh bao: Nhieu mat"))
+                    else:
+                        box, _ = boxes[0]
+                        matched_idx = recognize_single_face(frame, box, self.known_encodings)
+                        if matched_idx is not None:
+                            name = self.known_names[matched_idx]
+                            local_boxes.append((box, name))
+                            if matched_idx != self._auth.candidate_idx:
+                                self._auth.candidate_idx = matched_idx
+                                self._auth.confirm_count = 0
+
+                            self._auth.confirm_count += 1
+                            self._auth.status = (
+                                f"VERIFYING: {name} ({self._auth.confirm_count}/{AUTH_CONFIRM_CHECKS})"
+                            )
+
+                            if self._auth.confirm_count >= AUTH_CONFIRM_CHECKS:
+                                self._auth.member_idx = matched_idx
+                                self._auth.expires_at = now + AUTH_TIMEOUT_SECONDS
+                                self._auth.last_face_seen = now
+                                self._auth.last_reverify = now
+                                self._auth.status = f"AUTHORIZED: {name}"
+                                LOGGER.info(">>> XAC THUC THANH CONG: %s duoc phep dieu khien!", name)
+                        else:
+                            self._auth.candidate_idx = None
+                            self._auth.confirm_count = 0
+                            self._auth.status = "LOCKED: Nguoi la (Khong co quyen)"
+                            local_boxes.append((box, "Unknown"))
+            else:
+                if now >= self._auth.expires_at:
+                    self._reset_control_state(now, "LOCKED: Het gio cap quyen (Timeout)")
+                    local_boxes = []
+                elif now - last_track_time >= TRACK_INTERVAL_AUTH:
+                    last_track_time = now
+                    _, boxes = detect_face_locations_fast(frame, FACE_SCALE)
+
+                    if len(boxes) == 0:
+                        if now - self._auth.last_face_seen > FACE_LOST_GRACE_PERIOD:
+                            self._reset_control_state(now, "LOCKED: Mat dau khuon mat")
+                            local_boxes = []
+                    elif len(boxes) > 1:
+                        self._reset_control_state(now, "LOCKED: Phat hien nhieu nguoi xen vao")
+                        local_boxes = []
+                    else:
+                        self._auth.last_face_seen = now
+                        box, _ = boxes[0]
+                        member_idx = self._auth.member_idx
+                        if member_idx is not None:
+                            local_boxes = [(box, self.known_names[member_idx])]
+
+                            if now - self._auth.last_reverify >= REVERIFY_INTERVAL_AUTH:
+                                self._auth.last_reverify = now
+                                matched_idx = recognize_single_face(frame, box, self.known_encodings)
+                                if matched_idx != member_idx:
+                                    self._reset_control_state(
+                                        now, "LOCKED: Phat hien doi nguoi dieu khien"
+                                    )
+                                    local_boxes = []
+
+            if self._auth.status != previous_status:
+                LOGGER.info("Trang thai: %s", self._auth.status)
+                previous_status = self._auth.status
+
+            # ------------------------------------------------------------------
+            # GIAI ĐOẠN 2: NHẬN DẠNG CỬ CHỈ TAY (CHỈ KHI ĐÃ CẤP QUYỀN)
+            # ------------------------------------------------------------------
+            command = None
+            if self._auth.is_authorized:
+                hand_roi = None
+                if local_boxes:
+                    (top, right, bottom, left), _ = local_boxes[0]
+                    fh, fw = frame.shape[:2]
+                    face_w = right - left
+                    face_h = bottom - top
+                    x0 = max(0, int(left - 2.5 * face_w))
+                    y0 = max(0, int(top - 0.5 * face_h))
+                    x1 = min(fw, int(right + 2.5 * face_w))
+                    y1 = min(fh, int(bottom + 3.0 * face_h))
+                    if (x1 - x0) > 80 and (y1 - y0) > 80:
+                        hand_roi = (x0, y0, x1, y1)
+
+                res = self.gesture_recognizer.process(frame, draw=False, roi=hand_roi)
+                command = res.gesture
+                payload = res.payload
+
+                if self._hand_active and command is None:
+                    request_stop("Khong con cu chi hop le")
+                self._hand_active = command is not None
+
+                accepted_command = self._gesture_filter.update(command, now)
+                if accepted_command is not None:
+                    dispatch_command(accepted_command, payload)
+
+            # Cập nhật snapshot cho luồng hiển thị chính
+            with self._state_lock:
+                self._is_authorized = self._auth.is_authorized
+                self._status = self._auth.status
+                self._expires_at = self._auth.expires_at
+                self._command = command
+                self._faces_boxes = list(local_boxes)
+                self._ai_fps = ai_fps
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Pi 4B Face & Gesture Controller")
+    parser = argparse.ArgumentParser(description="Pi 4B Async Face & Gesture Controller")
     parser.add_argument(
         "--camera",
         default=str(DEFAULT_CAMERA_SOURCE),
@@ -193,241 +423,101 @@ def main():
     )
     args = parser.parse_args()
 
-    # Tự động phát hiện headless trên Linux nếu không có biến môi trường DISPLAY
-    show_gui = not args.headless
-    if os.name != "nt" and not os.environ.get("DISPLAY"):
-        LOGGER.info("Phat hien moi truong khong co man hinh (DISPLAY khong ton tai). Tu dong bat che do --headless.")
-        show_gui = False
-
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%H:%M:%S",
     )
 
-    # Chuyển đổi nguồn camera
+    show_gui = not args.headless
+    if os.name != "nt" and not os.environ.get("DISPLAY"):
+        LOGGER.info("Phat hien moi truong khong co man hinh (DISPLAY khong ton tai). Tu dong bat --headless.")
+        show_gui = False
+
     camera_src = int(args.camera) if args.camera.isdigit() else args.camera
 
     known_encodings, known_names = load_team_members()
     gesture_recognizer = GestureRecognizer()
-    auth = AuthorizationManager()
-    gesture_filter = GestureFilter()
 
-    # Khởi động luồng đọc camera chuyên dụng chống delay
-    camera = CameraStream(src=camera_src, name="Pi4Camera")
-    camera.start()
+    camera = CameraStream(src=camera_src, name="Pi4Camera").start()
+    ai_worker = AsyncAIWorker(known_encodings, known_names, gesture_recognizer).start()
 
-    last_track_time = 0.0
-    last_scan_time = 0.0
     last_frame_id = -1
-    previous_status = None
-    hand_active = False
+    display_frame: Optional[np.ndarray] = None
 
-    # Đo lường hiệu năng FPS
+    frame_budget = 1.0 / TARGET_FPS
     frame_count = 0
     fps_start_time = time.monotonic()
     current_fps = 0.0
 
-    current_faces_boxes: List[Tuple[Tuple[int, int, int, int], Optional[str]]] = []
-
-    LOGGER.info("He thong da khoi dong xong! Che do GUI: %s", "BAT" if show_gui else "TAT (Headless)")
+    LOGGER.info("He thong bat dong bo da khoi dong! Target FPS: %d | GUI: %s", TARGET_FPS, "BAT" if show_gui else "TAT")
     LOGGER.info("Nhan 'q' de thoat, 'r' de khoa va xac thuc lai.")
 
     try:
         while camera.is_running():
-            grabbed, frame, last_frame_id = camera.read(last_frame_id)
-            if not grabbed or frame is None:
+            loop_start = time.monotonic()
+
+            grabbed, new_frame, new_id = camera.read(last_frame_id)
+            if grabbed and new_frame is not None:
+                last_frame_id = new_id
+                display_frame = new_frame
+                ai_worker.submit_frame(new_frame)
+
+            if display_frame is None:
                 time.sleep(0.01)
                 continue
 
             now = time.monotonic()
             frame_count += 1
-
-            # Cập nhật FPS mỗi giây
             if now - fps_start_time >= 1.0:
                 current_fps = frame_count / (now - fps_start_time)
                 frame_count = 0
                 fps_start_time = now
 
-            # ----------------------------------------------------------------------
-            # GIAI ĐOẠN 1: QUẢN LÝ XÁC THỰC KHUÔN MẶT
-            # ----------------------------------------------------------------------
-            if not auth.is_authorized:
-                # Trạng thái KHÓA: Quét định kỳ để tiết kiệm CPU cho Pi 4B
-                if now >= auth.retry_at and (now - last_scan_time >= DETECT_INTERVAL_LOCKED):
-                    last_scan_time = now
-                    rgb_small, boxes = detect_face_locations_fast(frame, FACE_SCALE)
-
-                    current_faces_boxes = []
-                    if len(boxes) == 0:
-                        auth.candidate_idx = None
-                        auth.confirm_count = 0
-                        auth.status = "LOCKED: Khong thay khuon mat"
-                    elif len(boxes) > 1:
-                        auth.candidate_idx = None
-                        auth.confirm_count = 0
-                        auth.status = "LOCKED: Phat hien nhieu nguoi (>1)"
-                        for box, _ in boxes:
-                            current_faces_boxes.append((box, "Canh bao: Nhieu mat"))
-                    else:
-                        # Có đúng 1 khuôn mặt: tiến hành so khớp danh tính
-                        box, small_loc = boxes[0]
-                        matched_idx = recognize_single_face(frame, box, known_encodings)
-                        if matched_idx is not None:
-                            name = known_names[matched_idx]
-                            current_faces_boxes.append((box, name))
-                            if matched_idx != auth.candidate_idx:
-                                auth.candidate_idx = matched_idx
-                                auth.confirm_count = 0
-
-                            auth.confirm_count += 1
-                            auth.status = f"VERIFYING: {name} ({auth.confirm_count}/{AUTH_CONFIRM_CHECKS})"
-
-                            if auth.confirm_count >= AUTH_CONFIRM_CHECKS:
-                                auth.member_idx = matched_idx
-                                auth.expires_at = now + AUTH_TIMEOUT_SECONDS
-                                auth.last_face_seen = now
-                                auth.last_reverify = now
-                                auth.status = f"AUTHORIZED: {name}"
-                                LOGGER.info(">>> XAC THUC THANH CONG: %s duoc phep dieu khien!", name)
-                        else:
-                            auth.candidate_idx = None
-                            auth.confirm_count = 0
-                            auth.status = "LOCKED: Nguoi la (Khong co quyen)"
-                            current_faces_boxes.append((box, "Unknown"))
-
-            else:
-                # Trạng thái ĐÃ CẤP QUYỀN: Tối ưu tối đa cho Pi 4B
-                # 1. Kiểm tra timeout tổng thể
-                if now >= auth.expires_at:
-                    auth.lock(now, "LOCKED: Het gio cap quyen (Timeout)")
-                    request_stop(auth.status)
-                    gesture_filter = GestureFilter()
-                    gesture_recognizer.reset()
-                    hand_active = False
-
-                elif now - last_track_time >= TRACK_INTERVAL_AUTH:
-                    # 2. Theo dõi mặt nhanh (chỉ kiểm tra vị trí/số lượng mặt)
-                    last_track_time = now
-                    rgb_small, boxes = detect_face_locations_fast(frame, FACE_SCALE)
-
-                    if len(boxes) == 0:
-                        # Nếu mất mặt, chờ hết thời gian grace period mới khóa
-                        if now - auth.last_face_seen > FACE_LOST_GRACE_PERIOD:
-                            auth.lock(now, "LOCKED: Mat dau khuon mat")
-                            request_stop(auth.status)
-                            gesture_filter = GestureFilter()
-                            gesture_recognizer.reset()
-                            hand_active = False
-                    elif len(boxes) > 1:
-                        # Xuất hiện người thứ 2 xen vào: khóa ngay lập tức vì an toàn
-                        auth.lock(now, "LOCKED: Phat hien nhieu nguoi xen vao")
-                        request_stop(auth.status)
-                        gesture_filter = GestureFilter()
-                        gesture_recognizer.reset()
-                        hand_active = False
-                    else:
-                        # Đúng 1 mặt: Cập nhật thời điểm nhìn thấy
-                        auth.last_face_seen = now
-                        box, small_loc = boxes[0]
-                        member_idx = auth.member_idx
-                        if member_idx is None:
-                            continue
-                        current_faces_boxes = [(box, known_names[member_idx])]
-
-                        # Tái xác thực danh tính định kỳ (mỗi 3s)
-                        if now - auth.last_reverify >= REVERIFY_INTERVAL_AUTH:
-                            auth.last_reverify = now
-                            matched_idx = recognize_single_face(frame, box, known_encodings)
-                            if matched_idx != member_idx:
-                                auth.lock(now, "LOCKED: Phat hien doi nguoi dieu khien")
-                                request_stop(auth.status)
-                                gesture_filter = GestureFilter()
-                                gesture_recognizer.reset()
-                                hand_active = False
-                                
-            # In log khi trạng thái hệ thống thay đổi
-            if auth.status != previous_status:
-                LOGGER.info("Trang thai: %s", auth.status)
-                previous_status = auth.status
-
-            # ----------------------------------------------------------------------
-            # GIAI ĐOẠN 2: NHẬN DẠNG CỬ CHỈ TAY (CHỈ KHI ĐÃ CẤP QUYỀN)
-            # ----------------------------------------------------------------------
-            command = None
-            if auth.is_authorized:
-                hand_roi = None
-                if current_faces_boxes:
-                    (top, right, bottom, left), _ = current_faces_boxes[0]
-                    fh, fw = frame.shape[:2]
-                    face_w = right - left
-                    face_h = bottom - top
-                    # Mở rộng vùng quanh người: ngang ±2.5x chiều rộng mặt, dọc từ trên đầu xuống 3.5x chiều cao mặt
-                    x0 = max(0, int(left - 2.5 * face_w))
-                    y0 = max(0, int(top - 0.5 * face_h))
-                    x1 = min(fw, int(right + 2.5 * face_w))
-                    y1 = min(fh, int(bottom + 3.0 * face_h))
-                    if (x1 - x0) > 80 and (y1 - y0) > 80:
-                        hand_roi = (x0, y0, x1, y1)
-
-                # Xử lý MediaPipe bàn tay (chỉ vẽ lên ảnh khi bật GUI để tiết kiệm CPU)
-                res = gesture_recognizer.process(frame, draw=show_gui)
-                command = res.gesture
-                payload = res.payload
-
-                if hand_active and command is None:
-                    request_stop("Khong con cu chi hop le")
-                hand_active = command is not None
-
-                accepted_command = gesture_filter.update(command, now)
-                if accepted_command is not None:
-                    dispatch_command(accepted_command, payload)
-
-            # ----------------------------------------------------------------------
-            # GIAI ĐOẠN 3: HIỂN THỊ GUI / HEADLESS HANDLING
-            # ----------------------------------------------------------------------
             if show_gui:
-                # Vẽ bounding box khuôn mặt
-                for (top, right, bottom, left), label in current_faces_boxes:
-                    color = (0, 255, 0) if auth.is_authorized else (0, 0, 255)
-                    cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
-                    cv2.putText(
-                        frame, label, (left, max(20, top - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2
-                    )
+                canvas = display_frame.copy()
+                is_auth, status, expires_at, command, faces_boxes, ai_fps = ai_worker.get_snapshot()
 
-                # Vẽ thanh thông tin trạng thái & FPS
-                color_hud = (0, 255, 0) if auth.is_authorized else (0, 0, 255)
-                time_remain = max(0.0, auth.expires_at - now) if auth.is_authorized else 0.0
-                info_line1 = f"{auth.status}" + (f" | Con: {time_remain:.1f}s" if auth.is_authorized else "")
-                info_line2 = f"Lenh: {command or '--'} | FPS Pi: {current_fps:.1f}"
+                for (top, right, bottom, left), label in faces_boxes:
+                    color = (0, 255, 0) if is_auth else (0, 0, 255)
+                    cv2.rectangle(canvas, (left, top), (right, bottom), color, 2)
+                    if label:
+                        cv2.putText(
+                            canvas, label, (left, max(20, top - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2,
+                        )
 
-                cv2.putText(frame, info_line1, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_hud, 2)
-                cv2.putText(frame, info_line2, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
-                cv2.putText(frame, "q: Thoat | r: Khoa thu cong", (10, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+                color_hud = (0, 255, 0) if is_auth else (0, 0, 255)
+                time_remain = max(0.0, expires_at - now) if is_auth else 0.0
+                info_line1 = f"{status}" + (f" | Con: {time_remain:.1f}s" if is_auth else "")
+                info_line2 = f"Lenh: {command or '--'} | Loop: {current_fps:.1f} FPS | AI: {ai_fps:.1f} FPS"
 
-                cv2.imshow(WINDOW_NAME, frame)
+                cv2.putText(canvas, info_line1, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_hud, 2)
+                cv2.putText(canvas, info_line2, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+                cv2.putText(canvas, "q: Thoat | r: Khoa thu cong", (10, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+                cv2.imshow(WINDOW_NAME, canvas)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
                     break
                 if key == ord("r"):
-                    auth.lock(now, "LOCKED: Khoa chu dong bang phim 'r'")
-                    request_stop(auth.status)
-                    gesture_filter = GestureFilter()
-                    gesture_recognizer.reset()
-                    hand_active = False
+                    ai_worker.request_manual_lock("LOCKED: Khoa chu dong bang phim 'r'")
 
                 if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                     break
-            else:
-                # Chế độ Headless: Nhường CPU nhẹ
-                time.sleep(0.002)
+
+            # Điều tiết thời gian ngủ để giữ ổn định nhịp TARGET_FPS
+            elapsed = time.monotonic() - loop_start
+            sleep_time = frame_budget - elapsed
+            if sleep_time > 0:
+                time.sleep(sleep_time)
 
     except KeyboardInterrupt:
         LOGGER.info("Nhan tin hieu dung tu ban phim (Ctrl+C).")
     except Exception:
         LOGGER.exception("Chuong trinh dung do ngoai le he thong")
     finally:
+        ai_worker.stop()
         request_stop("Chuong trinh ket thuc")
         camera.stop()
         gesture_recognizer.close()
