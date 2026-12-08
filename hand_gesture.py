@@ -2,12 +2,6 @@
 hand_gesture.py - Nhận dạng cử chỉ tay offline trên Raspberry Pi 4B (ARM64)
 sử dụng OpenCV DNN + ONNX (không phụ thuộc tập lệnh AES của MediaPipe Tasks).
 
-Luồng xử lý:
-    frame -> Palm Detection (ONNX 192x192) -> Căn chỉnh xoay vùng bàn tay
-          -> Hand Landmark (ONNX 224x224) -> 21 landmark chuẩn MediaPipe (0..20)
-          -> Tracking vùng bàn tay ở frame kế tiếp (giảm tải CPU cho Pi 4)
-          -> Phân loại 4 ngón -> Bỏ phiếu N frame -> Chuỗi byte gửi SPI
-
 Yêu cầu offline (đặt cùng thư mục với file này):
     - palm_detection_mediapipe_2023feb.onnx
     - handpose_estimation_mediapipe_2023feb.onnx
@@ -27,14 +21,12 @@ LANDMARK_MODEL_PATH = str(BASE_DIR / "handpose_estimation_mediapipe_2023feb.onnx
 
 # --- Cấu hình cử chỉ (Giữ nguyên theo bảng ký hiệu và chuỗi byte của hệ thống) ---
 
-# Trạng thái 4 ngón (trỏ, giữa, áp út, út); 1 = duỗi, 0 = co.
 FINGER_PATTERNS = {
     (1, 0, 0, 0): "TIEN",
     (1, 1, 0, 0): "LUI",
     (1, 1, 1, 1): "DUNG",
 }
 
-# Nhãn cử chỉ -> chuỗi byte gửi sang STM32 Blue Pill
 GESTURE_TO_BYTES = {
     "TIEN": bytes([0x01]),
     "LUI": bytes([0x02]),
@@ -43,15 +35,14 @@ GESTURE_TO_BYTES = {
 
 # --- Tham số nhận dạng & chống nhiễu ----------------------------------------------
 
-EXTEND_RATIO = 1.1     # ngón duỗi nếu |cổ tay-đầu ngón| > ratio * |cổ tay-khớp PIP|
-MIN_HAND_SIZE = 0.08   # |cổ tay-gốc ngón giữa| tối thiểu, tính theo chiều cao khung hình
-VOTE_WINDOW = 8        # số frame gần nhất dùng để bỏ phiếu
-MIN_VOTES = 6          # số phiếu tối thiểu để chấp nhận một cử chỉ
+EXTEND_RATIO = 1.1       # ngón duỗi nếu |cổ tay-đầu ngón| > ratio * |cổ tay-khớp PIP|
+MIN_HAND_SIZE = 0.08     # |cổ tay-gốc ngón giữa| tối thiểu, tính theo chiều cao khung hình
+VOTE_WINDOW = 5          # số frame gần nhất dùng để bỏ phiếu
+MIN_VOTES = 4            # số phiếu tối thiểu để chấp nhận một cử chỉ
 
-PALM_SCORE_THRESH = 0.60   # ngưỡng tin cậy phát hiện lòng bàn tay
-HAND_PRESENCE_THRESH = 0.50  # ngưỡng tin cậy có bàn tay trong ROI
+PALM_SCORE_THRESH = 0.60
+HAND_PRESENCE_THRESH = 0.50
 
-# (chỉ số khớp PIP, chỉ số đầu ngón) của ngón trỏ, giữa, áp út, út
 _FINGERS = ((6, 8), (10, 12), (14, 16), (18, 20))
 
 HAND_CONNECTIONS = (
@@ -79,8 +70,6 @@ def classify(points, min_size: float) -> Optional[str]:
     return FINGER_PATTERNS.get(pattern)
 
 
-# --- Bộ suy luận ONNX 2 giai đoạn (Palm Detection -> Hand Landmark) --------------
-
 def _generate_palm_anchors(input_size: int = 192) -> np.ndarray:
     """Sinh 2016 SSD anchors chuẩn MediaPipe cho đầu vào 192x192 (stride 8 & 16)."""
     strides = (8, 16)
@@ -98,7 +87,7 @@ def _generate_palm_anchors(input_size: int = 192) -> np.ndarray:
 
 
 class _OnnxHandTracker:
-    """Chạy Palm Detection + Hand Landmark 21 điểm bằng cv2.dnn trên CPU ARM64."""
+    """Chạy Palm Detection + Hand Landmark 21 điểm bằng cv2.dnn (NHWC) trên ARM64."""
 
     PALM_SIZE = 192
     LANDMARK_SIZE = 224
@@ -120,8 +109,8 @@ class _OnnxHandTracker:
         self._lm_out_names = self._lm_net.getUnconnectedOutLayersNames()
 
         self._anchors = _generate_palm_anchors(self.PALM_SIZE)
-        # Lưu vùng ROI xoay từ frame trước: (cx, cy, box_size, rotation_rad)
         self._tracked_roi: Optional[Tuple[float, float, float, float]] = None
+        self._skip_toggle = False
 
     def reset(self):
         self._tracked_roi = None
@@ -130,13 +119,15 @@ class _OnnxHandTracker:
         """Trả về mảng (21, 2) tọa độ pixel (x, y) trên bgr_frame hoặc None."""
         roi = self._tracked_roi
         if roi is None:
+            self._skip_toggle = not self._skip_toggle
+            if self._skip_toggle:
+                return None
             roi = self._detect_palm_roi(bgr_frame)
             if roi is None:
                 return None
 
         pts, score = self._predict_landmarks(bgr_frame, roi)
         if pts is None or score < HAND_PRESENCE_THRESH:
-            # Mất dấu tay khi đang tracking -> thử tìm lại bằng Palm Detection ngay trong frame này
             if self._tracked_roi is not None:
                 self._tracked_roi = None
                 roi = self._detect_palm_roi(bgr_frame)
@@ -147,7 +138,6 @@ class _OnnxHandTracker:
             self._tracked_roi = None
             return None
 
-        # Cập nhật ROI cho frame kế tiếp từ chính 21 điểm vừa tìm được
         self._tracked_roi = self._roi_from_landmarks(pts)
         return pts
 
@@ -155,7 +145,6 @@ class _OnnxHandTracker:
         h, w = bgr_frame.shape[:2]
         size = self.PALM_SIZE
 
-        # Letterbox giữ nguyên tỷ lệ khung hình về 192x192
         scale = min(size / w, size / h)
         nw, nh = int(round(w * scale)), int(round(h * scale))
         resized = cv2.resize(bgr_frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
@@ -165,15 +154,14 @@ class _OnnxHandTracker:
         canvas = np.zeros((size, size, 3), dtype=np.uint8)
         canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized
 
-        # RGB chuẩn hóa [-1.0, 1.0] theo đúng chuẩn OpenCV Zoo mp_palmdet
+        # Model ONNX từ TFLite dùng layout NHWC: (1, 192, 192, 3), chuẩn hóa [-1.0, 1.0]
         rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32)
         rgb = (rgb / 127.5) - 1.0
-        blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]  # (1, 3, 192, 192)
+        blob = np.expand_dims(rgb, axis=0)
 
         self._palm_net.setInput(blob)
         outputs = self._palm_net.forward(self._palm_out_names)
 
-        # Phân tách tensor regressors (1, 2016, 18) và classificators (1, 2016, 1)
         boxes_raw = None
         scores_raw = None
         for out in outputs:
@@ -186,7 +174,6 @@ class _OnnxHandTracker:
         if boxes_raw is None or scores_raw is None:
             return None
 
-        # Sigmoid ổn định số học
         clipped = np.clip(scores_raw, -30.0, 30.0)
         scores = 1.0 / (1.0 + np.exp(-clipped))
         best_idx = int(np.argmax(scores))
@@ -196,19 +183,16 @@ class _OnnxHandTracker:
         anchor = self._anchors[best_idx]
         reg = boxes_raw[best_idx]
 
-        # Giải mã tọa độ tâm, kích thước và 7 keypoint lòng bàn tay trên không gian [0, 1] của canvas 192x192
         cx = reg[0] / size + anchor[0]
         cy = reg[1] / size + anchor[1]
         bw = reg[2] / size
         bh = reg[3] / size
 
-        # Keypoint 0: cổ tay (wrist), Keypoint 2: gốc ngón giữa (middle finger MCP)
         kp0_x = reg[4] / size + anchor[0]
         kp0_y = reg[5] / size + anchor[1]
         kp2_x = reg[8] / size + anchor[0]
         kp2_y = reg[9] / size + anchor[1]
 
-        # Quy đổi ngược từ canvas 192x192 (có letterbox) về tọa độ pixel trên ảnh gốc (w, h)
         def to_img_xy(nx: float, ny: float) -> Tuple[float, float]:
             px = (nx * size - pad_x) / scale
             py = (ny * size - pad_y) / scale
@@ -219,11 +203,9 @@ class _OnnxHandTracker:
         box_cx, box_cy = to_img_xy(cx, cy)
         box_size = max(bw, bh) * size / scale
 
-        # Góc xoay đưa trục (wrist -> middle MCP) hướng thẳng lên trên (-pi/2)
         angle = math.atan2(mid_y - wrist_y, mid_x - wrist_x)
         rotation = angle - (-math.pi / 2.0)
 
-        # Dịch tâm khung dọc theo trục bàn tay và mở rộng 2.6 lần để bao trọn các đầu ngón
         shift_y = -0.5 * box_size
         rot_cx = box_cx - shift_y * math.sin(rotation)
         rot_cy = box_cy + shift_y * math.cos(rotation)
@@ -241,7 +223,6 @@ class _OnnxHandTracker:
         out_size = self.LANDMARK_SIZE
         angle_deg = math.degrees(rotation)
 
-        # Biến đổi affine cắt và xoay vùng bàn tay về vuông 224x224 thẳng đứng
         rot_mat = cv2.getRotationMatrix2D((cx, cy), angle_deg, 1.0)
         rot_mat[0, 2] += (out_size * 0.5) - cx
         rot_mat[1, 2] += (out_size * 0.5) - cy
@@ -257,41 +238,41 @@ class _OnnxHandTracker:
             borderMode=cv2.BORDER_CONSTANT,
         )
 
-        # RGB chuẩn hóa [0.0, 1.0] theo đúng chuẩn OpenCV Zoo mp_handpose
+        # Model Hand Landmark cũng dùng layout NHWC: (1, 224, 224, 3), chuẩn hóa [0.0, 1.0]
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]  # (1, 3, 224, 224)
+        blob = np.expand_dims(rgb, axis=0)
 
         self._lm_net.setInput(blob)
         outputs = self._lm_net.forward(self._lm_out_names)
 
         lm_raw = None
-        conf = 0.0
+        conf = None
         for out in outputs:
             flat = out.reshape(-1)
-            if flat.size == 63:
-                lm_raw = flat.reshape(21, 3)
-            elif flat.size == 1:
+            if flat.size == 63 and lm_raw is None:
+                cand = flat.reshape(21, 3)
+                # Screen landmarks nằm trong hệ [0..224], phân biệt với world landmarks (mét)
+                if float(np.max(np.abs(cand[:, :2]))) > 2.0:
+                    lm_raw = cand
+            elif flat.size == 1 and conf is None:
                 conf = float(flat[0])
 
-        if lm_raw is None:
+        if lm_raw is None or conf is None:
             return None, 0.0
 
-        # Ánh xạ ngược 21 điểm từ không gian crop 224x224 về tọa độ pixel ảnh gốc
         inv_mat = cv2.invertAffineTransform(rot_mat)
         ones = np.ones((21, 1), dtype=np.float32)
-        pts_hom = np.hstack([lm_raw[:, :2], ones])  # (21, 3)
-        pts_img = pts_hom @ inv_mat.T               # (21, 2)
+        pts_hom = np.hstack([lm_raw[:, :2], ones])
+        pts_img = pts_hom @ inv_mat.T
         return pts_img, conf
 
     @staticmethod
     def _roi_from_landmarks(pts: np.ndarray) -> Tuple[float, float, float, float]:
-        """Tính ROI xoay cho frame kế tiếp từ 21 điểm vừa nhận diện."""
         wrist = pts[0]
         mid_mcp = pts[9]
         angle = math.atan2(float(mid_mcp[1] - wrist[1]), float(mid_mcp[0] - wrist[0]))
         rotation = angle - (-math.pi / 2.0)
 
-        # Xoay các điểm về hệ quy chiếu thẳng đứng để lấy bounding box chặt nhất
         cos_a = math.cos(-rotation)
         sin_a = math.sin(-rotation)
         centered = pts - wrist
@@ -300,13 +281,10 @@ class _OnnxHandTracker:
 
         min_x, max_x = float(rx.min()), float(rx.max())
         min_y, max_y = float(ry.min()), float(ry.max())
-        box_w = max_x - min_x
-        box_h = max_y - min_y
-        roi_size = max(box_w, box_h) * 2.0
+        roi_size = max(max_x - min_x, max_y - min_y) * 2.0
 
         local_cx = 0.5 * (min_x + max_x)
         local_cy = 0.5 * (min_y + max_y)
-        # Xoay tâm trở lại hệ tọa độ ảnh gốc
         cos_p = math.cos(rotation)
         sin_p = math.sin(rotation)
         cx = float(wrist[0]) + local_cx * cos_p - local_cy * sin_p
@@ -320,9 +298,9 @@ class _OnnxHandTracker:
 @dataclass
 class GestureResult:
     hand_found: bool
-    raw: Optional[str]        # nhãn thô của frame hiện tại
-    gesture: Optional[str]    # nhãn ổn định, None nếu chưa đủ chắc chắn
-    payload: Optional[bytes]  # chuỗi byte gửi SPI, None nếu không có lệnh
+    raw: Optional[str]
+    gesture: Optional[str]
+    payload: Optional[bytes]
 
 
 class GestureRecognizer:
@@ -337,7 +315,6 @@ class GestureRecognizer:
         self._history = deque(maxlen=VOTE_WINDOW)
 
     def process(self, frame, draw: bool = False, roi=None) -> GestureResult:
-        """Xử lý một frame BGR. roi = (x0, y0, x1, y1) theo pixel nếu cần giới hạn vùng."""
         if frame is None or frame.size == 0:
             self._history.append(None)
             return GestureResult(False, None, None, None)
@@ -359,12 +336,10 @@ class GestureRecognizer:
         return GestureResult(found, raw, gesture, GESTURE_TO_BYTES.get(gesture))
 
     def reset(self):
-        """Xóa lịch sử bỏ phiếu và trạng thái tracking khi mất quyền hoặc người dùng rời khung hình."""
         self._history.clear()
         self._tracker.reset()
 
     def close(self):
-        """Giải phóng tài nguyên bộ nhận dạng."""
         self._history.clear()
         self._tracker.reset()
 
@@ -389,7 +364,6 @@ class GestureRecognizer:
             cv2.circle(img, p, 3, (0, 0, 255), -1)
 
 
-# --- Shim tương thích: process_gesture(frame) -> (frame, command) ------------------
 _default = None
 
 
@@ -402,8 +376,9 @@ def process_gesture(frame):
 
 
 if __name__ == "__main__":
-    # Bước kiểm thử độc lập module nhận dạng cử chỉ trước khi tích hợp main.py
-    cap = cv2.VideoCapture(0)
+    # Kiểm thử nhanh nhận dạng bàn tay bằng luồng RTSP (thay đúng IP nếu cần)
+    src = "rtsp://admin:VZBRIC@192.168.1.146:554/ch1/sub"
+    cap = cv2.VideoCapture(src)
     with GestureRecognizer() as rec:
         while True:
             ok, img = cap.read()

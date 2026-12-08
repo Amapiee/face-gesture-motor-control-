@@ -40,6 +40,7 @@ class CameraStream:
         self._stopped: bool = False
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self._frame_id: int = 0
 
         self._init_capture()
 
@@ -93,17 +94,17 @@ class CameraStream:
             with self._lock:
                 self._grabbed = grabbed
                 self._frame = frame
+                self._frame_id += 1
 
             # Nhường CPU một khoảng cực nhỏ để các thread khác không bị đói tài nguyên
             time.sleep(0.005)
 
-    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
-        """Trả về (trạng thái đọc được, frame mới nhất)."""
+    # Thêm tham số last_id vào read():
+    def read(self, last_id: int = -1) -> Tuple[bool, Optional[np.ndarray], int]:
         with self._lock:
-            if not self._grabbed or self._frame is None:
-                return False, None
-            # Trả về bản sao hoặc frame mới nhất
-            return True, self._frame.copy()
+            if not self._grabbed or self._frame is None or self._frame_id == last_id:
+                return False, None, self._frame_id
+            return True, self._frame.copy(), self._frame_id
 
     def is_running(self) -> bool:
         return not self._stopped

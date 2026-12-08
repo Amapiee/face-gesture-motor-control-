@@ -27,18 +27,21 @@ import numpy as np
 from camera_stream import CameraStream
 from hand_gesture import GestureRecognizer
 
+cv2.setNumThreads(3)
+
 LOGGER = logging.getLogger("FaceHandController")
 BASE_DIR = Path(__file__).resolve().parent
 
 # --- CẤU HÌNH HỆ THỐNG ------------------------------------------------------------
 TEAM_MEMBERS = [("Team Member", "team_member_1.jpg"), ("Team Member", "team_member_2.jpg")]
-DEFAULT_CAMERA_SOURCE = "rtsp://admin:VZBRIC@192.168.1.146:554/ch1/main"
+DEFAULT_CAMERA_SOURCE = "rtsp://admin:VZBRIC@192.168.0.105:554/ch1/sub"
 
 # Tối ưu hóa xử lý ảnh trên Pi 4B
 FACE_SCALE = 0.25  # Thu nhỏ về 25% (vd: 640x480 -> 160x120) giúp tìm khuôn mặt siêu nhanh
 FACE_TOLERANCE = 0.45  # Ngưỡng khoảng cách nhận dạng (càng nhỏ càng nghiêm ngặt)
 
 # Thời gian và tần suất (giây)
+TRACK_INTERVAL_AUTH = 0.15 # Tần suất quét mặt khi ĐÃ CẤP QUYỀN (6-7 lần/giây)
 DETECT_INTERVAL_LOCKED = 0.2  # Tần suất quét mặt khi đang KHÓA (5 lần/giây)
 REVERIFY_INTERVAL_AUTH = 3.0   # Tần suất xác thực lại danh tính 128D khi ĐÃ CẤP QUYỀN
 FACE_LOST_GRACE_PERIOD = 1.0   # Cho phép mất mặt tối đa 1.0s (tránh nháy khóa do chớp mắt/quay đầu nhẹ)
@@ -47,7 +50,6 @@ AUTH_TIMEOUT_SECONDS = 30.0    # Thời hạn tối đa của một phiên đi�
 REAUTH_DELAY_SECONDS = 1.0     # Thời gian chờ trước khi cho phép quét lại sau khi bị khóa
 
 WINDOW_NAME = "Pi4 Face & Hand Gesture Controller"
-
 
 def load_team_members() -> Tuple[List[np.ndarray], List[str]]:
     """Tải và tính toán trước đặc trưng (128D embeddings) cho các thành viên nhóm."""
@@ -212,6 +214,7 @@ def main():
     camera = CameraStream(src=camera_src, name="Pi4Camera")
     camera.start()
 
+    last_track_time = 0.0
     last_scan_time = 0.0
     previous_status = None
     hand_active = False
@@ -299,8 +302,9 @@ def main():
                     gesture_recognizer.reset()
                     hand_active = False
 
-                else:
+                elif now - last_track_time >= TRACK_INTERVAL_AUTH:
                     # 2. Theo dõi mặt nhanh (chỉ kiểm tra vị trí/số lượng mặt)
+                    last_track_time = now
                     rgb_small, boxes = detect_face_locations_fast(frame, FACE_SCALE)
 
                     if len(boxes) == 0:
@@ -345,6 +349,20 @@ def main():
             # ----------------------------------------------------------------------
             command = None
             if auth.is_authorized:
+                hand_roi = None
+                if current_faces_boxes:
+                    (top, right, bottom, left), _ = current_faces_boxes[0]
+                    fh, fw = frame.shape[:2]
+                    face_w = right - left
+                    face_h = bottom - top
+                    # Mở rộng vùng quanh người: ngang ±2.5x chiều rộng mặt, dọc từ trên đầu xuống 3.5x chiều cao mặt
+                    x0 = max(0, int(left - 2.5 * face_w))
+                    y0 = max(0, int(top - 0.5 * face_h))
+                    x1 = min(fw, int(right + 2.5 * face_w))
+                    y1 = min(fh, int(bottom + 3.0 * face_h))
+                    if (x1 - x0) > 80 and (y1 - y0) > 80:
+                        hand_roi = (x0, y0, x1, y1)
+
                 # Xử lý MediaPipe bàn tay (chỉ vẽ lên ảnh khi bật GUI để tiết kiệm CPU)
                 res = gesture_recognizer.process(frame, draw=show_gui)
                 command = res.gesture
