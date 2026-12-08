@@ -1,3 +1,8 @@
 /mediapipe-samples-main
 /venv/lib
 /venv/bin
+/venv
+/team_member_1.jpg
+/team_member_2.jpg
+*.pyc
+__pycache__/
