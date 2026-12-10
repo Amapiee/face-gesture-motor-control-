@@ -17,7 +17,7 @@ Bài tập lớn kết hợp môn **AI** (xử lý ảnh, nhận dạng) và mô
 ### Phân công theo môn
 
 | Phần | Môn | Nội dung |
-|---|---|---|
+|---   |---  |---       |
 | Nhận dạng khuôn mặt, chống giả mạo, nhận dạng cử chỉ, xử lý nhiều người | **AI** | Chạy trên Raspberry Pi (Python) |
 | Truyền SPI, firmware Blue Pill, driver động cơ, cơ chế an toàn | **VXL** | Raspberry Pi (master) → Blue Pill (slave) |
 
@@ -95,12 +95,17 @@ Lưu ý:
 
 ```
 .
-├── main.py              # Vòng lặp chính: xác thực mặt (dual-tier) → nhận cử chỉ, quản lý timeout
-├── hand_gesture.py      # Phân loại cử chỉ dựa trên 21 landmarks MediaPipe Tasks
-├── camera_stream.py     # Threaded Video Stream chuyên dụng chống delay tích lũy cho RTSP/Pi 4B
-├── hand_landmarker.task # Model MediaPipe Tasks (bản float16 ~7.8MB)
-├── team_member_1.jpg    # Ảnh chân dung thành viên (KHÔNG đưa lên GitHub công khai)
-└── README.md
+├── main.py                                   # Kiến trúc 3 luồng bất đồng bộ: CameraStream + AsyncAIWorker + Main Loop
+├── hand_gesture.py                           # Nhận dạng cử chỉ tay offline bằng OpenCV DNN + ONNX (21 landmarks)
+├── camera_stream.py                          # Threaded Video Stream chuyên dụng chống delay tích lũy cho RTSP/Pi 4B
+├── palm_detection_mediapipe_2023feb.onnx     # Model ONNX phát hiện bàn tay (192x192)
+├── handpose_estimation_mediapipe_2023feb.onnx# Model ONNX ước lượng 21 điểm khớp bàn tay (224x224)
+├── hand_landmarker.task                      # Model MediaPipe Tasks cũ (không dùng trên Pi 4B do lỗi thiếu tập lệnh AES)
+├── team_member_1.jpg / team_member_2.jpg     # Ảnh chân dung thành viên (KHÔNG đưa lên GitHub công khai)
+├── requirements.txt                          # Danh sách thư viện Python của dự án
+├── readme_raspberrypi.md                     # Ghi chú chi tiết về phần cứng, ARM64, lỗi AES & UART trên Pi 4B
+└── test/
+    └── test_uart.py                          # Script kiểm thử giao tiếp UART
 ```
 
 Nếu đưa mã nguồn lên GitHub, hãy thêm ảnh khuôn mặt vào `.gitignore` vì đây là dữ liệu cá nhân.
@@ -112,14 +117,17 @@ Nếu đưa mã nguồn lên GitHub, hãy thêm ảnh khuôn mặt vào `.gitign
 ### 5.1 Chạy thử nghiệm
 
 ```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate      Linux/macOS: source .venv/bin/activate
-pip install opencv-python numpy mediapipe face_recognition
+python -m venv venv
+# Windows: venv\Scripts\activate      Linux/macOS: source venv/bin/activate
+pip install -r requirements.txt
 
-# Chạy với webcam máy tính (có giao diện GUI)
+# Chạy với luồng RTSP mặc định (cấu hình trong main.py)
 python main.py
 
-# Chạy với IP camera (luồng RTSP)
+# Chạy với webcam máy tính (có giao diện GUI)
+python main.py --camera 0
+
+# Chạy với IP camera (luồng RTSP tùy chọn)
 python main.py --camera "rtsp://user:password@192.168.1.64:554/stream2"
 
 # Chạy chế độ không màn hình (Headless qua SSH trên Pi)
@@ -128,15 +136,12 @@ python main.py --camera 0 --headless
 
 ### 5.2 Trên Raspberry Pi
 
+> Xem chi tiết kiểm tra phần cứng ARM64, xử lý lỗi `Illegal instruction (AES)` của MediaPipe và cấu hình UART tại [readme_raspberrypi.md](readme_raspberrypi.md).
+
 **Chuẩn bị hệ điều hành**
 
-1. Cài **Raspberry Pi OS 64-bit**.
-2. Bật SPI: `sudo raspi-config` → *Interface Options* → *SPI* → *Enable*, rồi khởi động lại.
-3. Kiểm tra thiết bị SPI đã xuất hiện: `ls /dev/spidev*` (kỳ vọng thấy `/dev/spidev0.0`).
-
-**Phiên bản Python**
-
-MediaPipe công bố quy trình build đã được kiểm thử với Python **3.9 đến 3.12**. Kiểm tra bản Python của hệ điều hành bằng `python3 --version`. Nếu bản của bạn mới hơn, hãy cài song song một bản 3.11 hoặc 3.12 (ví dụ bằng `uv` hoặc `pyenv`) và dùng bản đó cho dự án.
+1. Cài **Raspberry Pi OS 64-bit (ARM64)**.
+2. Bật giao tiếp phần cứng (`SPI` hoặc `UART` tùy phương án kết nối STM32) bằng `sudo raspi-config` → *Interface Options*, rồi khởi động lại.
 
 **Cài thư viện**
 
@@ -144,12 +149,14 @@ MediaPipe công bố quy trình build đã được kiểm thử với Python **
 sudo apt update
 sudo apt install -y build-essential cmake libopenblas-dev liblapack-dev python3-venv
 
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv venv
+source venv/bin/activate
 pip install --upgrade pip
-pip install numpy opencv-python mediapipe spidev
-pip install dlib face_recognition   # biên dịch dlib từ mã nguồn, rất chậm
+pip install numpy opencv-python pillow pyserial spidev
+pip install dlib face_recognition   # biên dịch dlib từ mã nguồn, mất nhiều thời gian
 ```
+
+> **Lưu ý:** `hand_gesture.py` hiện tại đã chuyển sang chạy **OpenCV DNN + ONNX** (`palm_detection_mediapipe_2023feb.onnx` và `handpose_estimation_mediapipe_2023feb.onnx`), **không còn phụ thuộc MediaPipe Tasks** khi chạy trên Raspberry Pi 4B (do CPU Cortex-A72 thiếu tập lệnh `AES`).
 
 Lưu ý:
 - **Cài `dlib` mất nhiều thời gian** (có thể hàng chục phút) và có thể hết RAM nếu Pi ít bộ nhớ. Nếu bị lỗi, tăng swap tạm thời.
@@ -200,28 +207,29 @@ print(spi.xfer2([0x01, 0xAA]))   # kỳ vọng nhận lại [1, 170]
 
 Sau đó mới nối Blue Pill (cho Blue Pill nhận và bật LED hoặc gửi lại byte), cuối cùng mới gắn driver và động cơ. Dùng logic analyzer để chụp waveform đưa vào báo cáo.
 
-### Bảng cử chỉ → chuỗi byte (cập nhật theo đề của thầy)
+### Bảng cử chỉ → chuỗi byte (trong `hand_gesture.py`, gửi qua UART)
 
-| Cử chỉ | Lệnh | Chuỗi byte |
-|---|---|---|
-| (ví dụ) Tiến | TIEN | `0x01` |
-| ... | ... | ... |
+| Cử chỉ (số ngón duỗi) | Lệnh | Ý nghĩa | Chuỗi byte (HEX) |
+|---|---|---|---|
+| 1 ngón (Trỏ) | `E` | Động cơ quay thuận | `E0 34` |
+| 2 ngón (Trỏ + Giữa) | `F` | Động cơ quay ngược | `FA 59` |
+| 3 ngón (Trỏ + Giữa + Áp út) | `G` | Động cơ tăng tốc | `14 DB` |
+| 4 ngón (Trỏ → Út) | `H` | Động cơ giảm tốc | `2A 33` |
 
 ---
 
-## 8. Hiện trạng code và các điểm đã tối ưu cho Raspberry Pi 4B
+## 8. Hiện trạng code và các vấn đề hiệu năng trên Raspberry Pi 4B
 
-Hệ thống đã được tái cấu trúc và tối ưu hóa chuyên sâu cho tài nguyên của Raspberry Pi 4B:
+Hệ thống đã được tái cấu trúc theo **kiến trúc 3 luồng bất đồng bộ** (`CameraStream` → `AsyncAIWorker` → `Main Loop`):
 
-| # | Vấn đề ban đầu | Hậu quả | Trạng thái & Giải pháp tối ưu đã áp dụng |
-|---|---|---|---|
-| 1 | `face_encodings` chạy ở mọi frame | CPU Pi 4 tụt xuống < 1 FPS | **ĐÃ GIẢI QUYẾT**: Chuyển sang chiến lược *Dual-tier*: Khi LOCKED chỉ quét mặt 4 lần/s; khi AUTHORIZED chỉ dùng HOG location nhẹ (scale 0.25) và chỉ tái xác thực vector 128D mỗi 3s. |
-| 2 | RTSP camera bị trễ hình tích lũy | Delay video 5-10s | **ĐÃ GIẢI QUYẾT**: Tạo `camera_stream.py` chạy thread ngầm, luôn luôn trả về khung hình mới nhất và tự động reconnect. |
-| 3 | Thiếu model `hand_landmarker.task` | Crash `FileNotFoundError` | **ĐÃ GIẢI QUYẾT**: Đã tải file model chính thức từ MediaPipe (float16 ~7.8MB) về thư mục dự án. |
-| 4 | `is_authenticated` không lưu trạng thái | Nhánh cử chỉ không chạy | **ĐÃ GIẢI QUYẾT**: Quản lý bằng `AuthorizationManager` kèm timeout 30s và bộ đệm mất mặt 1.0s (Grace period). |
-| 5 | Lỗi GUI khi chạy SSH không màn hình | Crash `cannot open display` | **ĐÃ GIẢI QUYẾT**: Hỗ trợ cờ `--headless` và tự động nhận diện nếu Linux không có biến `$DISPLAY`. |
-| 6 | Spam log liên tục ở console | Tràn terminal | **ĐÃ GIẢI QUYẾT**: Chỉ log khi đổi trạng thái và hiển thị FPS thực tế. |
-| 7 | Giao tiếp SPI sang STM32 | Chưa gửi tín hiệu thật | Nhóm phần cứng chủ động điền vào hàm `dispatch_command()` và `request_stop()`. |
+| # | Hạng mục | Trạng thái & Ghi chú hiện tại |
+|---|---|---|
+| 1 | Xác thực khuôn mặt | **ĐÃ TỐI ƯU**: Dùng OpenCV Haar Cascade để tìm vị trí mặt nhanh (fallback `dlib` HOG), crop đúng vùng mặt trước khi convert RGB trích xuất 128D. Khi `LOCKED` quét mỗi `0.30s`; khi `AUTHORIZED` quét vị trí mỗi `0.35s` và tái xác thực 128D mỗi `3.0s`. |
+| 2 | Đọc RTSP bất đồng bộ | **ĐÃ CÓ**: `camera_stream.py` chạy thread ngầm, luôn trả về khung hình mới nhất và tự động reconnect. |
+| 3 | Nhận dạng cử chỉ tay offline | **ĐÃ TỐI ƯU**: `hand_gesture.py` ưu tiên `onnxruntime` (fallback `cv2.dnn`) + 2 model `.onnx` (tránh lỗi `AES` của MediaPipe Tasks), ánh xạ sang 4 lệnh `E`, `F`, `G`, `H`. |
+| 4 | Hỗ trợ chạy không màn hình | **ĐÃ CÓ**: Cờ `--headless` và tự động tắt GUI khi không có `$DISPLAY`. |
+| 5 | Giao tiếp phần cứng STM32 | **CHƯA TÍCH HỢP**: `dispatch_command()` và `request_stop()` trong `main.py` đang ở trạng thái placeholder (`TODO`) cho UART. |
+| 6 | Điều tiết CPU & nhiệt độ Pi 4B | **ĐÃ TỐI ƯU**: Giới hạn `AI_TARGET_FPS = 12`, `TARGET_FPS = 20`, `cv2.setNumThreads(2)` và bỏ copy frame thừa để tránh bão hòa CPU gây *thermal throttling*. |
 
 ---
 

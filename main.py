@@ -22,8 +22,8 @@ import numpy as np
 from camera_stream import CameraStream
 from hand_gesture import GestureRecognizer
 
-# Dành 3 nhân cho OpenCV DNN, chừa 1 nhân cho luồng đọc RTSP và luồng chính
-cv2.setNumThreads(3)
+# Dành 2 nhân cho OpenCV, chừa tài nguyên cho ONNX Runtime, luồng RTSP và hệ điều hành
+cv2.setNumThreads(2)
 
 LOGGER = logging.getLogger("FaceHandController")
 BASE_DIR = Path(__file__).resolve().parent
@@ -35,16 +35,17 @@ TEAM_MEMBERS = [
 ]
 DEFAULT_CAMERA_SOURCE = "rtsp://admin:VZBRIC@192.168.0.105:554/ch1/sub"
 
-# Nhịp khung hình mục tiêu của vòng lặp chính (đổi thành 24 hoặc 30 tùy nhu cầu)
-TARGET_FPS = 30
+# Nhịp khung hình mục tiêu: tách riêng vòng lặp hiển thị và vòng lặp AI để tránh quá nhiệt Pi 4B
+TARGET_FPS = 20
+AI_TARGET_FPS = 12
 
 # Tối ưu hóa nhận diện khuôn mặt cho luồng /ch1/sub (640x360)
-FACE_SCALE = 0.5         # 640x360 -> 320x180 px: đủ nét cho HOG bắt mặt chính xác
+FACE_SCALE = 0.5         # 640x360 -> 320x180 px
 FACE_TOLERANCE = 0.53    # Ngưỡng khoảng cách 128D phù hợp với camera IP
 
 # Thời gian và tần suất (giây)
-TRACK_INTERVAL_AUTH = 0.15     # Tần suất quét vị trí mặt khi ĐÃ CẤP QUYỀN
-DETECT_INTERVAL_LOCKED = 0.20  # Tần suất quét mặt khi đang KHÓA
+TRACK_INTERVAL_AUTH = 0.35     # Tần suất quét vị trí mặt khi ĐÃ CẤP QUYỀN
+DETECT_INTERVAL_LOCKED = 0.30  # Tần suất quét mặt khi đang KHÓA
 REVERIFY_INTERVAL_AUTH = 3.0   # Tần suất tái xác thực vector 128D khi ĐÃ CẤP QUYỀN
 FACE_LOST_GRACE_PERIOD = 1.0   # Cho phép mất mặt tối đa 1.0s trước khi khóa
 AUTH_CONFIRM_CHECKS = 2        # Số lần khớp mặt liên tiếp để mở khóa
@@ -53,6 +54,9 @@ REAUTH_DELAY_SECONDS = 1.0     # Thời gian chờ trước khi quét lại sau 
 
 WINDOW_NAME = "Pi4 Face & Hand Gesture Controller"
 
+# Haar Cascade nhanh hơn dlib HOG 5x-10x trên Pi 4B; fallback về dlib HOG nếu thiếu file XML
+_CASCADE_PATH = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+_FACE_CASCADE = cv2.CascadeClassifier(str(_CASCADE_PATH)) if _CASCADE_PATH.is_file() else None
 
 def load_team_members() -> Tuple[List[np.ndarray], List[str]]:
     """Tải và tính toán trước đặc trưng (128D embeddings) cho các thành viên nhóm."""
@@ -77,10 +81,18 @@ def load_team_members() -> Tuple[List[np.ndarray], List[str]]:
 
 
 def detect_face_locations_fast(frame: np.ndarray, scale: float = FACE_SCALE):
-    """Tìm nhanh vị trí các khuôn mặt trên ảnh thu nhỏ (HOG detector)."""
-    small = cv2.resize(frame, (0, 0), fx=scale, fy=scale)
-    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-    locations = face_recognition.face_locations(rgb)
+    """Tìm nhanh vị trí các khuôn mặt trên ảnh thu nhỏ (ưu tiên Haar Cascade, fallback HOG)."""
+    small = cv2.resize(frame, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+    if _FACE_CASCADE is not None and not _FACE_CASCADE.empty():
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        rects = _FACE_CASCADE.detectMultiScale(
+            gray, scaleFactor=1.15, minNeighbors=5, minSize=(36, 36)
+        )
+        locations = [(y, x + w, y + h, x) for (x, y, w, h) in rects]
+    else:
+        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        locations = face_recognition.face_locations(rgb)
+
     scale_y = frame.shape[0] / small.shape[0]
     scale_x = frame.shape[1] / small.shape[1]
 
@@ -93,7 +105,7 @@ def detect_face_locations_fast(frame: np.ndarray, scale: float = FACE_SCALE):
             round(left * scale_x),
         )
         upscaled_boxes.append((box, (top, right, bottom, left)))
-    return rgb, upscaled_boxes
+    return None, upscaled_boxes
 
 
 def recognize_single_face(
@@ -101,9 +113,22 @@ def recognize_single_face(
     full_box: Tuple[int, int, int, int],
     known_encodings: List[np.ndarray],
 ) -> Optional[int]:
-    """Trích xuất 128D trên khung hình gốc tại đúng vùng mặt đã phát hiện."""
-    rgb_full = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
-    encodings = face_recognition.face_encodings(rgb_full, [full_box])
+    """Trích xuất 128D chỉ trên vùng crop quanh khuôn mặt để tránh convert RGB toàn khung hình."""
+    fh, fw = bgr_frame.shape[:2]
+    top, right, bottom, left = full_box
+    pad_w = int((right - left) * 0.25)
+    pad_h = int((bottom - top) * 0.25)
+    x0 = max(0, left - pad_w)
+    y0 = max(0, top - pad_h)
+    x1 = min(fw, right + pad_w)
+    y1 = min(fh, bottom + pad_h)
+
+    crop_bgr = bgr_frame[y0:y1, x0:x1]
+    if crop_bgr.size == 0:
+        return None
+    rgb_crop = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+    local_box = (top - y0, right - x0, bottom - y0, left - x0)
+    encodings = face_recognition.face_encodings(rgb_crop, [local_box])
     if not encodings:
         return None
     distances = face_recognition.face_distance(known_encodings, encodings[0])
@@ -166,17 +191,18 @@ class GestureFilter:
         return None
 
 
-# --- KHU VỰC GIAO TIẾP STM32 / BLUE PILL (TODO) -----------------------------------
+# --- KHU VỰC GIAO TIẾP STM32 / BLUE PILL QUA UART (TODO) ----------------------------
 def dispatch_command(command: str, payload: Optional[bytes]):
-    """Gửi chuỗi byte cử chỉ hợp lệ tới STM32 Blue Pill qua SPI."""
-    LOGGER.info(">>> GUI LENH DIEU KHIEN: %s (payload=%s)", command, payload)
-    # TODO: spi.xfer2(list(payload)) - Nhóm phát triển phần cứng sẽ điền tại đây
+    """Gửi 2 byte mã lệnh cử chỉ hợp lệ (E/F/G/H) tới STM32 Blue Pill qua UART."""
+    hex_str = payload.hex(" ").upper() if payload else "--"
+    LOGGER.info(">>> GUI LENH DIEU KHIEN: %s (payload=%s)", command, hex_str)
+    # TODO: ser.write(payload) - Nhóm phát triển phần cứng sẽ điền tại đây
 
 
 def request_stop(reason: str):
-    """Gửi lệnh dừng khẩn cấp/an toàn tới động cơ khi mất quyền hoặc mất dấu tay."""
+    """Gửi lệnh dừng/trạng thái an toàn tới động cơ qua UART khi mất quyền hoặc mất dấu tay."""
     LOGGER.info("--- DUNG DONG CO: %s", reason)
-    # TODO: Gửi byte dừng (vd: 0x00) qua SPI tới Blue Pill
+    # TODO: Gửi frame/lệnh dừng an toàn qua UART tới Blue Pill
 
 
 # ----------------------------------------------------------------------------------
@@ -263,10 +289,11 @@ class AsyncAIWorker:
         ai_count = 0
         ai_fps_start = time.monotonic()
         ai_fps = 0.0
+        ai_budget = 1.0 / AI_TARGET_FPS
 
         while not self._stopped:
             with self._frame_lock:
-                frame = None if self._latest_frame is None else self._latest_frame.copy()
+                frame = self._latest_frame
                 self._latest_frame = None
 
             if frame is None:
@@ -408,6 +435,12 @@ class AsyncAIWorker:
                 self._faces_boxes = list(local_boxes)
                 self._ai_fps = ai_fps
 
+            # Điều tiết nhịp AI để CPU không bão hòa 100% gây quá nhiệt (thermal throttling)
+            cycle_elapsed = time.monotonic() - now
+            ai_sleep = ai_budget - cycle_elapsed
+            if ai_sleep > 0:
+                time.sleep(ai_sleep)
+
 
 def main():
     parser = argparse.ArgumentParser(description="Pi 4B Async Face & Gesture Controller")
@@ -455,17 +488,21 @@ def main():
 
     try:
         while camera.is_running():
-            loop_start = time.monotonic()
-
             grabbed, new_frame, new_id = camera.read(last_frame_id)
-            if grabbed and new_frame is not None:
-                last_frame_id = new_id
-                display_frame = new_frame
-                ai_worker.submit_frame(new_frame)
-
-            if display_frame is None:
-                time.sleep(0.01)
+            if not grabbed or new_frame is None:
+                # Chưa có frame mới từ camera: chỉ xử lý phím bấm nhẹ và nhường CPU
+                if show_gui:
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q"):
+                        break
+                    if key == ord("r"):
+                        ai_worker.request_manual_lock("LOCKED: Khoa chu dong bang phim 'r'")
+                time.sleep(0.005)
                 continue
+
+            # Chỉ chạy tiếp khi có khung hình MỚI thực sự từ camera
+            last_frame_id = new_id
+            ai_worker.submit_frame(new_frame.copy() if show_gui else new_frame)
 
             now = time.monotonic()
             frame_count += 1
@@ -475,7 +512,7 @@ def main():
                 fps_start_time = now
 
             if show_gui:
-                canvas = display_frame.copy()
+                canvas = new_frame
                 is_auth, status, expires_at, command, faces_boxes, ai_fps = ai_worker.get_snapshot()
 
                 for (top, right, bottom, left), label in faces_boxes:
@@ -490,7 +527,7 @@ def main():
                 color_hud = (0, 255, 0) if is_auth else (0, 0, 255)
                 time_remain = max(0.0, expires_at - now) if is_auth else 0.0
                 info_line1 = f"{status}" + (f" | Con: {time_remain:.1f}s" if is_auth else "")
-                info_line2 = f"Lenh: {command or '--'} | Loop: {current_fps:.1f} FPS | AI: {ai_fps:.1f} FPS"
+                info_line2 = f"Lenh: {command or '--'} | Cam: {current_fps:.1f} FPS | AI: {ai_fps:.1f} FPS"
 
                 cv2.putText(canvas, info_line1, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_hud, 2)
                 cv2.putText(canvas, info_line2, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
@@ -507,7 +544,7 @@ def main():
                     break
 
             # Điều tiết thời gian ngủ để giữ ổn định nhịp TARGET_FPS
-            elapsed = time.monotonic() - loop_start
+            elapsed = time.monotonic() - now
             sleep_time = frame_budget - elapsed
             if sleep_time > 0:
                 time.sleep(sleep_time)

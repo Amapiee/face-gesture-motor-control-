@@ -6,6 +6,7 @@ Yêu cầu offline (đặt cùng thư mục với file này):
     - palm_detection_mediapipe_2023feb.onnx
     - handpose_estimation_mediapipe_2023feb.onnx
 """
+import logging
 import math
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -15,22 +16,31 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
+
+LOGGER = logging.getLogger(__name__)
+
 BASE_DIR = Path(__file__).resolve().parent
 PALM_MODEL_PATH = str(BASE_DIR / "palm_detection_mediapipe_2023feb.onnx")
 LANDMARK_MODEL_PATH = str(BASE_DIR / "handpose_estimation_mediapipe_2023feb.onnx")
 
-# --- Cấu hình cử chỉ (Giữ nguyên theo bảng ký hiệu và chuỗi byte của hệ thống) ---
+# --- Cấu hình cử chỉ (4 mã lệnh UART 16-bit E, F, G, H) -----------------------------
 
 FINGER_PATTERNS = {
-    (1, 0, 0, 0): "TIEN",
-    (1, 1, 0, 0): "LUI",
-    (1, 1, 1, 1): "DUNG",
+    (1, 0, 0, 0): "E",  # 1 ngón (Trỏ): động cơ quay thuận
+    (1, 1, 0, 0): "F",  # 2 ngón (Trỏ + Giữa): động cơ quay ngược
+    (1, 1, 1, 0): "G",  # 3 ngón (Trỏ + Giữa + Áp út): động cơ tăng tốc
+    (1, 1, 1, 1): "H",  # 4 ngón (Trỏ -> Út): động cơ giảm tốc
 }
 
 GESTURE_TO_BYTES = {
-    "TIEN": bytes([0x01]),
-    "LUI": bytes([0x02]),
-    "DUNG": bytes([0x00]),
+    "E": bytes.fromhex("E034"),
+    "F": bytes.fromhex("FA59"),
+    "G": bytes.fromhex("14DB"),
+    "H": bytes.fromhex("2A33"),
 }
 
 # --- Tham số nhận dạng & chống nhiễu ----------------------------------------------
@@ -87,26 +97,45 @@ def _generate_palm_anchors(input_size: int = 192) -> np.ndarray:
 
 
 class _OnnxHandTracker:
-    """Chạy Palm Detection + Hand Landmark 21 điểm bằng cv2.dnn (NHWC) trên ARM64."""
+    """Chạy Palm Detection + Hand Landmark 21 điểm bằng onnxruntime (ưu tiên) hoặc cv2.dnn."""
 
     PALM_SIZE = 192
     LANDMARK_SIZE = 224
 
-    def __init__(self, palm_model_path: str, landmark_model_path: str):
+    def __init__(self, palm_model_path: str, landmark_model_path: str, num_threads: int = 2):
         if not Path(palm_model_path).is_file():
             raise FileNotFoundError(f"Khong tim thay model Palm Detection: {palm_model_path}")
         if not Path(landmark_model_path).is_file():
             raise FileNotFoundError(f"Khong tim thay model Hand Landmark: {landmark_model_path}")
 
-        self._palm_net = cv2.dnn.readNetFromONNX(palm_model_path)
-        self._palm_net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-        self._palm_net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
-        self._palm_out_names = self._palm_net.getUnconnectedOutLayersNames()
+        self._use_ort = ort is not None
+        if self._use_ort:
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = num_threads
+            opts.inter_op_num_threads = 1
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        self._lm_net = cv2.dnn.readNetFromONNX(landmark_model_path)
-        self._lm_net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-        self._lm_net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
-        self._lm_out_names = self._lm_net.getUnconnectedOutLayersNames()
+            self._palm_sess = ort.InferenceSession(
+                palm_model_path, sess_options=opts, providers=["CPUExecutionProvider"]
+            )
+            self._palm_input_name = self._palm_sess.get_inputs()[0].name
+
+            self._lm_sess = ort.InferenceSession(
+                landmark_model_path, sess_options=opts, providers=["CPUExecutionProvider"]
+            )
+            self._lm_input_name = self._lm_sess.get_inputs()[0].name
+            LOGGER.info("HandTracker su dung backend: onnxruntime (threads=%d)", num_threads)
+        else:
+            self._palm_net = cv2.dnn.readNetFromONNX(palm_model_path)
+            self._palm_net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            self._palm_net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            self._palm_out_names = self._palm_net.getUnconnectedOutLayersNames()
+
+            self._lm_net = cv2.dnn.readNetFromONNX(landmark_model_path)
+            self._lm_net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            self._lm_net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            self._lm_out_names = self._lm_net.getUnconnectedOutLayersNames()
+            LOGGER.warning("Khong co onnxruntime, fallback sang cv2.dnn (cham hon tren ARM64).")
 
         self._anchors = _generate_palm_anchors(self.PALM_SIZE)
         self._tracked_roi: Optional[Tuple[float, float, float, float]] = None
@@ -156,11 +185,15 @@ class _OnnxHandTracker:
 
         # Model ONNX từ TFLite dùng layout NHWC: (1, 192, 192, 3), chuẩn hóa [-1.0, 1.0]
         rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32)
-        rgb = (rgb / 127.5) - 1.0
+        rgb *= (1.0 / 127.5)
+        rgb -= 1.0
         blob = np.expand_dims(rgb, axis=0)
 
-        self._palm_net.setInput(blob)
-        outputs = self._palm_net.forward(self._palm_out_names)
+        if self._use_ort:
+            outputs = self._palm_sess.run(None, {self._palm_input_name: blob})
+        else:
+            self._palm_net.setInput(blob)
+            outputs = self._palm_net.forward(self._palm_out_names)
 
         boxes_raw = None
         scores_raw = None
@@ -239,11 +272,15 @@ class _OnnxHandTracker:
         )
 
         # Model Hand Landmark cũng dùng layout NHWC: (1, 224, 224, 3), chuẩn hóa [0.0, 1.0]
-        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32)
+        rgb *= (1.0 / 255.0)
         blob = np.expand_dims(rgb, axis=0)
 
-        self._lm_net.setInput(blob)
-        outputs = self._lm_net.forward(self._lm_out_names)
+        if self._use_ort:
+            outputs = self._lm_sess.run(None, {self._lm_input_name: blob})
+        else:
+            self._lm_net.setInput(blob)
+            outputs = self._lm_net.forward(self._lm_out_names)
 
         lm_raw = None
         conf = None

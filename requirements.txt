@@ -2,8 +2,9 @@
 numpy>=1.24.0,<2.0.0
 opencv-python>=4.8.0
 
-# Nhận dạng cử chỉ tay (MediaPipe Tasks API)
-mediapipe>=0.10.9
+# Nhận dạng cử chỉ tay (ONNX Runtime ưu tiên cho Pi 4B ARM64)
+onnxruntime>=1.16.0
+# mediapipe>=0.10.9  # Không dùng trên Pi 4B do thiếu tập lệnh AES
 
 # Nhận dạng khuôn mặt (yêu cầu biên dịch dlib từ CMake)
 dlib>=19.24.0
@@ -12,5 +13,5 @@ face-recognition-models>=0.3.0
 Pillow>=10.0.0
 
 # Giao tiếp phần cứng SPI với STM32 Blue Pill (mở comment dòng dưới khi tích hợp TODO)
-
+pyserial>=3.6.0
 # spidev>=3.6
