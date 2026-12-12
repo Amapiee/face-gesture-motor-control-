@@ -1,0 +1,6 @@
+# Dữ liệu cá nhân, model lớn và mật khẩu camera: không đưa lên GitHub
+face/
+embeddings.npz
+models/*.onnx
+camera_url.txt
+__pycache__/
